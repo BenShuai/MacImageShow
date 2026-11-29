@@ -29,6 +29,12 @@ final class ViewModel: ObservableObject {
         return "\(url.lastPathComponent)  ·  \(positionText)"
     }
 
+    /// 当前图片所在目录（用 ~ 缩写主目录路径）
+    var directoryPath: String {
+        guard let url = imageURL else { return "" }
+        return (url.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath
+    }
+
     /// 打开一张图片，并扫描其所在目录下的所有图片
     func open(url input: URL) {
         // 统一规范化路径，保证与目录枚举结果可比较

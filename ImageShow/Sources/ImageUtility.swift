@@ -49,11 +49,36 @@ enum ImageUtility {
         let scaleY = CGFloat(cg.height) / nsImage.size.height
         cropRect = cropRect.applying(CGAffineTransform(scaleX: scaleX, y: scaleY)).integral
 
-        // 翻转 Y 轴：view 坐标原点在左上，CGImage 坐标原点在左下
-        cropRect.origin.y = CGFloat(cg.height) - cropRect.maxY
-
+        // 裁剪框与 CGImage.cropping(to:) 都以左上角为原点，无需翻转 Y 轴
         guard let result = cg.cropping(to: cropRect) else { throw CropError.cropFailed }
         return result
+    }
+
+    /// 读取 CGImage 指定像素的原始 RGB 分量（左上角原点，不做色彩空间转换）
+    static func pixelComponents(in cgImage: CGImage, x: Int, y: Int) -> (r: Int, g: Int, b: Int, a: Int)? {
+        guard x >= 0, y >= 0, x < cgImage.width, y < cgImage.height,
+              let pixel = cgImage.cropping(to: CGRect(x: x, y: y, width: 1, height: 1)) else {
+            return nil
+        }
+        var bytes = [UInt8](repeating: 0, count: 4)
+        let space = cgImage.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(data: &bytes, width: 1, height: 1,
+                                  bitsPerComponent: 8, bytesPerRow: 4, space: space,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            return nil
+        }
+        ctx.draw(pixel, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        var r = Int(bytes[0])
+        var g = Int(bytes[1])
+        var b = Int(bytes[2])
+        let a = Int(bytes[3])
+        // 还原预乘 alpha
+        if a > 0 && a < 255 {
+            r = min(255, r * 255 / a)
+            g = min(255, g * 255 / a)
+            b = min(255, b * 255 / a)
+        }
+        return (r, g, b, a)
     }
 
     /// 以 PNG 格式写入图片

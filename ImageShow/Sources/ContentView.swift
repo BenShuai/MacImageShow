@@ -9,8 +9,16 @@ struct ContentView: View {
     @State private var fitScale: CGFloat = 1
     @State private var pinchStartScale: CGFloat?
 
+    // 放大后图片的平移量（仅当图片超出可视区时生效）
+    @State private var panOffset: CGSize = .zero
+    @State private var panStartOffset: CGSize?
+    @State private var viewportSize: CGSize = .zero
+
     @State private var cropping = false
     @State private var cropRect: CGRect = .zero
+
+    // 鼠标悬停在图片上时取到的颜色
+    @State private var hoverColor: HoverColor?
 
     @State private var showSidebar = true
     @State private var isDropTargeted = false
@@ -26,6 +34,10 @@ struct ContentView: View {
     var body: some View {
         VStack(spacing: 0) {
             topBar
+            if !vm.directoryPath.isEmpty {
+                Divider()
+                directoryBar
+            }
             Divider()
             HStack(spacing: 0) {
                 if showSidebar && !vm.urls.isEmpty {
@@ -72,6 +84,8 @@ struct ContentView: View {
         .onChange(of: vm.imageURL) { _ in
             cropping = false
             zoom = 1
+            panOffset = .zero
+            hoverColor = nil
         }
         .alert(isPresented: Binding(
             get: { vm.errorMessage != nil },
@@ -189,6 +203,40 @@ struct ContentView: View {
         .background(.ultraThinMaterial)
     }
 
+    /// 标题栏下方的当前图片目录位置
+    private var directoryBar: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "folder")
+                .font(.system(size: 10))
+            Text(vm.directoryPath)
+                .font(.system(size: 11))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+            Spacer(minLength: 0)
+            Button {
+                copyDirectoryPath()
+            } label: {
+                Image(systemName: "doc.on.doc")
+                    .font(.system(size: 10))
+            }
+            .buttonStyle(.plain)
+            .help("复制路径")
+        }
+        .foregroundColor(.secondary)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 4)
+        .background(Color(nsColor: .windowBackgroundColor).opacity(0.6))
+        .help(vm.directoryPath)
+    }
+
+    private func copyDirectoryPath() {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(vm.directoryPath, forType: .string)
+        vm.showToast("已复制路径")
+    }
+
     private var emptyState: some View {
         VStack(spacing: 14) {
             Image(systemName: "photo.on.rectangle.angled")
@@ -213,37 +261,153 @@ struct ContentView: View {
             let scale = max(minDisplayScale, fit * zoom)
             let viewW = imgW * scale
             let viewH = imgH * scale
+            let content = CGSize(width: viewW, height: viewH)
+            let offset = clampPan(panOffset, content: content, viewport: geo.size)
 
-            ScrollView([.horizontal, .vertical], showsIndicators: true) {
-                ZStack {
-                    Color.clear
-                        .frame(minWidth: geo.size.width, minHeight: geo.size.height)
-                    Image(nsImage: image)
-                        .resizable()
-                        .interpolation(.high)
-                        .frame(width: viewW, height: viewH)
-                        .overlay {
-                            if cropping {
-                                CropOverlay(imageSize: image.size,
-                                            displayScale: scale,
-                                            rect: $cropRect)
+            ZStack {
+                Image(nsImage: image)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: viewW, height: viewH)
+                    .overlay {
+                        if cropping {
+                            CropOverlay(imageSize: image.size,
+                                        displayScale: scale,
+                                        rect: $cropRect)
+                        } else {
+                            MouseTracker { point in
+                                updateHoverColor(at: point, image: image, displayScale: scale)
                             }
                         }
-                        .gesture(zoomGesture())
-                        .onTapGesture(count: 2) {
-                            guard !cropping else { return }
-                            withAnimation(.easeInOut(duration: 0.15)) {
-                                if abs(zoom - 1) < 0.02 { zoom = 2 / fit }
-                                else { zoom = 1 }
-                            }
+                    }
+                    .offset(x: offset.width, y: offset.height)
+                    .gesture(zoomGesture())
+                    .onTapGesture(count: 2) {
+                        guard !cropping else { return }
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            if abs(zoom - 1) < 0.02 { zoom = 2 / fit }
+                            else { zoom = 1 }
                         }
-                }
-                .frame(width: max(viewW, geo.size.width),
-                       height: max(viewH, geo.size.height))
+                    }
             }
-            .onChange(of: fit) { newValue in fitScale = newValue }
-            .onAppear { fitScale = fit }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .overlay(alignment: .topTrailing) {
+                if !cropping, let hover = hoverColor {
+                    colorChip(hover)
+                        .padding(10)
+                        .allowsHitTesting(false)
+                }
+            }
+            .contentShape(Rectangle())
+            .clipped()
+            .gesture(panGesture(viewport: geo.size, content: content),
+                     including: cropping ? .subviews : .all)
+            .onChange(of: fit) { newValue in
+                fitScale = newValue
+                panOffset = clampPan(panOffset,
+                                     content: CGSize(width: imgW * scale, height: imgH * scale),
+                                     viewport: geo.size)
+            }
+            .onChange(of: geo.size) { newValue in
+                viewportSize = newValue
+                panOffset = clampPan(panOffset,
+                                     content: CGSize(width: imgW * scale, height: imgH * scale),
+                                     viewport: newValue)
+            }
+            .onChange(of: zoom) { _ in
+                panOffset = clampPan(panOffset, content: content, viewport: geo.size)
+            }
+            .onAppear {
+                fitScale = fit
+                viewportSize = geo.size
+            }
         }
+    }
+
+    // MARK: - 取色
+
+    /// 把鼠标在图片显示区内的位置换算为原图像素并读取颜色
+    private func updateHoverColor(at point: CGPoint?, image: NSImage, displayScale: CGFloat) {
+        guard let point = point, displayScale > 0,
+              image.size.width > 0, image.size.height > 0,
+              let cg = ImageUtility.cgImage(of: image) else {
+            hoverColor = nil
+            return
+        }
+        let imgX = point.x / displayScale
+        let imgY = point.y / displayScale
+        guard imgX >= 0, imgY >= 0, imgX < image.size.width, imgY < image.size.height else {
+            hoverColor = nil
+            return
+        }
+        let px = min(cg.width - 1, max(0, Int(imgX * CGFloat(cg.width) / image.size.width)))
+        let py = min(cg.height - 1, max(0, Int(imgY * CGFloat(cg.height) / image.size.height)))
+        guard let c = ImageUtility.pixelComponents(in: cg, x: px, y: py) else { return }
+        let hover = HoverColor(r: c.r, g: c.g, b: c.b)
+        if hover != hoverColor { hoverColor = hover }
+    }
+
+    private func colorChip(_ hover: HoverColor) -> some View {
+        HStack(spacing: 8) {
+            RoundedRectangle(cornerRadius: 3)
+                .fill(hover.color)
+                .frame(width: 16, height: 16)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 3)
+                        .stroke(Color.black.opacity(0.25), lineWidth: 0.5)
+                )
+            Text("R \(hover.r)  G \(hover.g)  B \(hover.b)")
+                .foregroundColor(.secondary)
+            Text(hover.hex)
+                .foregroundColor(.primary)
+        }
+        .font(.system(size: 11).monospacedDigit())
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 6))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .stroke(Color.black.opacity(0.12), lineWidth: 0.5)
+        )
+    }
+
+    // MARK: - 平移
+
+    /// 把平移量限制在图片边界内；图片小于可视区时保持居中
+    private func clampPan(_ offset: CGSize, content: CGSize, viewport: CGSize) -> CGSize {
+        let maxX = max(0, (content.width - viewport.width) / 2)
+        let maxY = max(0, (content.height - viewport.height) / 2)
+        return CGSize(width: min(max(offset.width, -maxX), maxX),
+                      height: min(max(offset.height, -maxY), maxY))
+    }
+
+    private func panGesture(viewport: CGSize, content: CGSize) -> some Gesture {
+        DragGesture(minimumDistance: 2)
+            .onChanged { value in
+                guard !cropping else { return }
+                if panStartOffset == nil {
+                    panStartOffset = clampPan(panOffset, content: content, viewport: viewport)
+                }
+                let base = panStartOffset ?? .zero
+                panOffset = clampPan(CGSize(width: base.width + value.translation.width,
+                                            height: base.height + value.translation.height),
+                                     content: content, viewport: viewport)
+            }
+            .onEnded { _ in panStartOffset = nil }
+    }
+
+    /// 以当前缩放比例计算图片显示尺寸
+    private var currentContentSize: CGSize {
+        guard let image = vm.image else { return .zero }
+        let scale = max(minDisplayScale, fitScale * zoom)
+        return CGSize(width: image.size.width * scale, height: image.size.height * scale)
+    }
+
+    private func panBy(_ delta: CGSize) {
+        guard !cropping, vm.image != nil, viewportSize.width > 0 else { return }
+        panOffset = clampPan(CGSize(width: panOffset.width + delta.width,
+                                    height: panOffset.height + delta.height),
+                             content: currentContentSize, viewport: viewportSize)
     }
 
     private func zoomGesture() -> some Gesture {
@@ -279,12 +443,29 @@ struct ContentView: View {
 
     private func enterCrop() {
         guard let image = vm.image else { return }
-        zoom = 1
-        let insetX = image.size.width * 0.1
-        let insetY = image.size.height * 0.1
-        cropRect = CGRect(x: insetX, y: insetY,
-                          width: image.size.width - insetX * 2,
-                          height: image.size.height - insetY * 2)
+        // 保持当前缩放与平移，按当前可见区域初始化裁剪框
+        let scale = max(minDisplayScale, fitScale * zoom)
+        let content = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+        let offset = clampPan(panOffset, content: content, viewport: viewportSize)
+        let originX = (viewportSize.width - content.width) / 2 + offset.width
+        let originY = (viewportSize.height - content.height) / 2 + offset.height
+        let visible = CGRect(x: -originX, y: -originY,
+                             width: viewportSize.width, height: viewportSize.height)
+            .intersection(CGRect(origin: .zero, size: content))
+        let bounds = CGRect(origin: .zero, size: image.size)
+        let baseRect: CGRect
+        if visible.isNull || visible.isEmpty || scale <= 0 {
+            baseRect = bounds
+        } else {
+            baseRect = CGRect(x: visible.minX / scale, y: visible.minY / scale,
+                              width: visible.width / scale, height: visible.height / scale)
+                .intersection(bounds)
+        }
+        let insetX = baseRect.width * 0.1
+        let insetY = baseRect.height * 0.1
+        cropRect = CGRect(x: baseRect.minX + insetX, y: baseRect.minY + insetY,
+                          width: baseRect.width - insetX * 2,
+                          height: baseRect.height - insetY * 2)
         cropping = true
     }
 
@@ -370,17 +551,21 @@ struct ContentView: View {
             return nil
         }
 
-        // 触控板两指滑动（有 phase / 精确增量）交给 ScrollView 平移图片
+        // 触控板两指滑动：平移图片
         let isTrackpad = !event.phase.isEmpty || !event.momentumPhase.isEmpty
             || event.hasPreciseScrollingDeltas
-        if isTrackpad { return event }
+        if isTrackpad {
+            panBy(CGSize(width: event.scrollingDeltaX, height: event.scrollingDeltaY))
+            return nil
+        }
 
         // 物理鼠标滚轮：垂直滚动 = 缩放；横向滚轮（左右拨动）= 平移
         if abs(event.deltaY) >= abs(event.deltaX) {
             wheelZoom(by: event.deltaY, sensitive: false)
             return nil
         }
-        return event
+        panBy(CGSize(width: event.deltaX * 16, height: 0))
+        return nil
     }
 
     private func wheelZoom(by deltaY: CGFloat, sensitive: Bool) {
@@ -388,5 +573,64 @@ struct ContentView: View {
         let step = sensitive ? 0.02 : 0.12
         let factor = 1 + deltaY * step
         setDisplayScale(displayScale * factor)
+    }
+}
+
+/// 鼠标悬停取到的 RGB 颜色
+private struct HoverColor: Equatable {
+    let r: Int
+    let g: Int
+    let b: Int
+
+    var hex: String { String(format: "#%02X%02X%02X", r, g, b) }
+
+    var color: Color {
+        Color(red: Double(r) / 255, green: Double(g) / 255, blue: Double(b) / 255)
+    }
+}
+
+/// 鼠标位置跟踪层：只接收移动事件，不拦截点击/拖拽
+private struct MouseTracker: NSViewRepresentable {
+    var onMove: (CGPoint?) -> Void
+
+    func makeNSView(context: Context) -> TrackingView {
+        let view = TrackingView()
+        view.onMove = onMove
+        return view
+    }
+
+    func updateNSView(_ nsView: TrackingView, context: Context) {
+        nsView.onMove = onMove
+    }
+
+    final class TrackingView: NSView {
+        var onMove: ((CGPoint?) -> Void)?
+
+        override var isFlipped: Bool { true }
+
+        // 让下层 SwiftUI 视图继续处理拖拽/双击等手势
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            trackingAreas.forEach { removeTrackingArea($0) }
+            addTrackingArea(NSTrackingArea(
+                rect: bounds,
+                options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                owner: self
+            ))
+        }
+
+        override func mouseMoved(with event: NSEvent) {
+            onMove?(convert(event.locationInWindow, from: nil))
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            onMove?(convert(event.locationInWindow, from: nil))
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            onMove?(nil)
+        }
     }
 }
